@@ -1,0 +1,320 @@
+import os
+from datetime import date
+
+import pandas as pd
+import streamlit as st
+from sqlalchemy import create_engine, text
+from sqlalchemy.engine import Engine
+
+st.set_page_config(page_title="LF Material Tracker", page_icon="🏭", layout="wide")
+
+DEFAULT_MATERIALS = [
+    "C LIME", "Mixed Mat", "FeSi", "HC FeMn", "Mixed Mat", "MC FeMn",
+    "C LIME", "LC FeCr", "FeP", "Fe V(80%)", "e Nb(Lumps)", "FE Ti(70%)"
+]
+
+
+def get_database_url() -> str:
+    url = os.environ.get("DATABASE_URL")
+    if not url and "database" in st.secrets:
+        url = st.secrets["database"].get("url")
+    if not url:
+        st.error("Database connection is not configured. Add DATABASE_URL to Streamlit Secrets.")
+        st.stop()
+    # Supabase commonly supplies postgres://; SQLAlchemy expects postgresql://.
+    if url.startswith("postgres://"):
+        url = "postgresql://" + url[len("postgres://"):]
+    return url
+
+
+@st.cache_resource
+def get_engine() -> Engine:
+    return create_engine(get_database_url(), pool_pre_ping=True, pool_size=5, max_overflow=5)
+
+
+engine = get_engine()
+
+
+def init_db():
+    statements = [
+        """CREATE TABLE IF NOT EXISTS materials (
+            id BIGSERIAL PRIMARY KEY,
+            name TEXT NOT NULL,
+            active INTEGER NOT NULL DEFAULT 1,
+            slot_type TEXT NOT NULL DEFAULT 'Spare'
+        )""",
+        """CREATE TABLE IF NOT EXISTS entries (
+            id BIGSERIAL PRIMARY KEY,
+            entry_date TEXT NOT NULL,
+            furnace TEXT NOT NULL CHECK(furnace IN ('LF-1','LF-2')),
+            heat_id TEXT NOT NULL,
+            shift TEXT,
+            operator TEXT,
+            material_id BIGINT REFERENCES materials(id),
+            material_name TEXT NOT NULL,
+            quantity_kg DOUBLE PRECISION NOT NULL CHECK(quantity_kg > 0),
+            addition TEXT,
+            remarks TEXT,
+            created_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP
+        )""",
+        """CREATE TABLE IF NOT EXISTS heat_sequences (
+            furnace TEXT NOT NULL,
+            heat_id TEXT NOT NULL,
+            last_number BIGINT NOT NULL DEFAULT 0,
+            PRIMARY KEY (furnace, heat_id)
+        )""",
+        "CREATE INDEX IF NOT EXISTS idx_entries_heat ON entries(furnace, heat_id)",
+        "CREATE INDEX IF NOT EXISTS idx_entries_date ON entries(entry_date)",
+    ]
+    with engine.begin() as conn:
+        for stmt in statements:
+            conn.execute(text(stmt))
+        count = conn.execute(text("SELECT COUNT(*) FROM materials")).scalar_one()
+        if count == 0:
+            conn.execute(
+                text("INSERT INTO materials(name, active, slot_type) VALUES (:name, 1, 'Original')"),
+                [{"name": name} for name in DEFAULT_MATERIALS],
+            )
+
+
+def load_materials(active_only=False):
+    query = "SELECT * FROM materials"
+    if active_only:
+        query += " WHERE active=1"
+    return pd.read_sql_query(query + " ORDER BY id", engine)
+
+
+def load_entries():
+    return pd.read_sql_query("SELECT * FROM entries ORDER BY entry_date DESC, id DESC", engine)
+
+
+def preview_addition_number(furnace, heat_id):
+    with engine.connect() as conn:
+        count = conn.execute(text("SELECT last_number FROM heat_sequences WHERE furnace=:f AND heat_id=:h"),
+                             {"f": furnace, "h": heat_id}).scalar()
+    return int(count or 0) + 1
+
+
+def ordinal(n):
+    if 10 <= n % 100 <= 20:
+        suffix = "th"
+    else:
+        suffix = {1: "st", 2: "nd", 3: "rd"}.get(n % 10, "th")
+    return f"{n}{suffix} Addition"
+
+
+def save_entry(active_heat, material_id, material_name, quantity, remarks):
+    # Atomic per-heat numbering: simultaneous operators cannot receive the same number.
+    with engine.begin() as conn:
+        number = conn.execute(text("""
+            INSERT INTO heat_sequences(furnace, heat_id, last_number)
+            VALUES (:f, :h, 1)
+            ON CONFLICT (furnace, heat_id)
+            DO UPDATE SET last_number = heat_sequences.last_number + 1
+            RETURNING last_number
+        """), {"f": active_heat["furnace"], "h": active_heat["heat_id"]}).scalar_one()
+        conn.execute(text("""
+            INSERT INTO entries
+            (entry_date, furnace, heat_id, shift, operator, material_id,
+             material_name, quantity_kg, addition, remarks)
+            VALUES (:entry_date, :furnace, :heat_id, :shift, :operator, :material_id,
+                    :material_name, :quantity_kg, :addition, :remarks)
+        """), {
+            "entry_date": active_heat["date"], "furnace": active_heat["furnace"],
+            "heat_id": active_heat["heat_id"], "shift": active_heat["shift"],
+            "operator": active_heat["operator"], "material_id": material_id,
+            "material_name": material_name, "quantity_kg": quantity,
+            "addition": ordinal(number), "remarks": remarks,
+        })
+    return number
+
+
+init_db()
+st.title("🏭 Ladle Furnace Material Tracker")
+st.caption("Heat-wise material consumption register | LF-1 and LF-2")
+st.warning("Public-link mode: anyone who has this URL can view, add, change material settings, and delete records. Do not enter confidential plant information. This free deployment is a pilot, not a guaranteed production-grade service.")
+
+entries = load_entries()
+total_qty = float(entries["quantity_kg"].sum()) if not entries.empty else 0.0
+heat_count = entries[["furnace", "heat_id"]].drop_duplicates().shape[0] if not entries.empty else 0
+m1, m2, m3 = st.columns(3)
+m1.metric("Total entries", f"{len(entries):,}")
+m2.metric("Total consumption", f"{total_qty:,.2f} kg")
+m3.metric("Total heats", f"{heat_count:,}")
+
+tab_entry, tab_history, tab_reports, tab_materials = st.tabs(["➕ Add Material", "📋 Material History", "📊 Reports", "⚙️ Materials Setup"])
+
+with tab_entry:
+    st.subheader("Active heat")
+    if "active_heat" not in st.session_state:
+        st.session_state.active_heat = None
+    if "selected_material_id" not in st.session_state:
+        st.session_state.selected_material_id = None
+    active_heat = st.session_state.active_heat
+
+    if active_heat is None:
+        st.info("Start a heat by entering its details once. You can then add as many materials as required.")
+        with st.form("start_heat_form"):
+            c1, c2 = st.columns(2)
+            furnace = c1.selectbox("Ladle Furnace", ["LF-1", "LF-2"])
+            heat_id = c2.text_input("Heat ID *", placeholder="e.g. 2600145")
+            c3, c4 = st.columns(2)
+            heat_date = c3.date_input("Date", value=date.today())
+            shift = c4.selectbox("Shift", ["A", "B", "C"])
+            operator = st.text_input("Operator / Recorded by")
+            start = st.form_submit_button("Start Heat", type="primary", use_container_width=True)
+            if start:
+                if not heat_id.strip():
+                    st.error("Please enter a Heat ID.")
+                else:
+                    st.session_state.active_heat = {"furnace": furnace, "heat_id": heat_id.strip(),
+                                                    "date": heat_date.isoformat(), "shift": shift,
+                                                    "operator": operator.strip()}
+                    st.session_state.selected_material_id = None
+                    st.rerun()
+    else:
+        a, b = st.columns([4, 1])
+        with a:
+            st.success(f"**{active_heat['furnace']}** · Heat **{active_heat['heat_id']}** · {active_heat['date']} · Shift **{active_heat['shift']}** · Operator: **{active_heat['operator'] or 'Not specified'}**")
+        with b:
+            if st.button("End / Change Heat", use_container_width=True):
+                st.session_state.active_heat = None
+                st.session_state.selected_material_id = None
+                st.rerun()
+
+        st.subheader("Select material")
+        st.caption("Click a material box. Then enter the quantity to record that addition.")
+        materials = load_materials(active_only=True)
+        if materials.empty:
+            st.warning("No active materials. Add or enable materials in Materials Setup.")
+        else:
+            for start_idx in range(0, len(materials), 3):
+                row = materials.iloc[start_idx:start_idx + 3]
+                cols = st.columns(3)
+                for col, (_, material) in zip(cols, row.iterrows()):
+                    mid = int(material["id"])
+                    with col:
+                        selected = st.session_state.selected_material_id == mid
+                        if st.button(("✓ " if selected else "") + str(material["name"]), key=f"material_button_{mid}",
+                                     use_container_width=True, type="primary" if selected else "secondary"):
+                            st.session_state.selected_material_id = mid
+                            st.rerun()
+
+        selected_id = st.session_state.selected_material_id
+        selected = materials[materials["id"] == selected_id] if selected_id is not None and not materials.empty else pd.DataFrame()
+        if not selected.empty:
+            mr = selected.iloc[0]
+            material_name, material_id = str(mr["name"]), int(mr["id"])
+            number = preview_addition_number(active_heat["furnace"], active_heat["heat_id"])
+            st.divider()
+            st.subheader(f"Add {material_name}")
+            st.info(f"Next expected sequence: **{ordinal(number)}**. The final number is assigned safely when saved.")
+            with st.form("quantity_form", clear_on_submit=True):
+                quantity = st.number_input("Quantity added (kg)", min_value=0.0, step=1.0, format="%.3f")
+                remarks = st.text_input("Remarks (optional)")
+                c_save, c_cancel = st.columns(2)
+                save = c_save.form_submit_button("Save Quantity", type="primary", use_container_width=True)
+                cancel = c_cancel.form_submit_button("Cancel", use_container_width=True)
+                if save:
+                    if quantity <= 0:
+                        st.error("Quantity must be greater than zero.")
+                    else:
+                        actual_number = save_entry(active_heat, material_id, material_name, quantity, remarks.strip())
+                        st.session_state.selected_material_id = None
+                        st.success(f"Saved {quantity:,.3f} kg of {material_name} as {ordinal(actual_number)}.")
+                        st.rerun()
+                if cancel:
+                    st.session_state.selected_material_id = None
+                    st.rerun()
+
+        st.divider()
+        st.subheader("Entries recorded for this heat")
+        current = load_entries()
+        if not current.empty:
+            current = current[(current["furnace"] == active_heat["furnace"]) & (current["heat_id"] == active_heat["heat_id"])]
+        if current.empty:
+            st.caption("No material additions recorded for this heat yet.")
+        else:
+            st.dataframe(current[["material_name", "quantity_kg", "addition", "created_at"]].rename(columns={
+                "material_name": "Material", "quantity_kg": "Quantity (kg)", "addition": "Addition number", "created_at": "Saved at"}),
+                use_container_width=True, hide_index=True)
+            st.metric("Total consumption for this heat", f"{current['quantity_kg'].sum():,.3f} kg")
+
+with tab_history:
+    st.subheader("Consumption records")
+    f1, f2, f3 = st.columns(3)
+    lf_filter = f1.selectbox("Furnace", ["All", "LF-1", "LF-2"], key="hist_lf")
+    heat_filter = f2.text_input("Search Heat ID", key="hist_heat")
+    material_filter = f3.selectbox("Material", ["All"] + sorted(entries["material_name"].dropna().unique().tolist()) if not entries.empty else ["All"], key="hist_mat")
+    filtered = entries.copy()
+    if lf_filter != "All": filtered = filtered[filtered["furnace"] == lf_filter]
+    if heat_filter.strip(): filtered = filtered[filtered["heat_id"].astype(str).str.contains(heat_filter.strip(), case=False)]
+    if material_filter != "All": filtered = filtered[filtered["material_name"] == material_filter]
+    show_cols = ["entry_date", "furnace", "heat_id", "shift", "operator", "material_name", "quantity_kg", "addition", "remarks"]
+    st.dataframe(filtered[show_cols].rename(columns={"entry_date":"Date", "furnace":"LF", "heat_id":"Heat ID", "shift":"Shift", "operator":"Operator", "material_name":"Material", "quantity_kg":"Quantity (kg)", "addition":"Addition", "remarks":"Remarks"}), use_container_width=True, hide_index=True)
+    st.download_button("⬇️ Export filtered history CSV", filtered[show_cols].to_csv(index=False).encode("utf-8-sig"), file_name="LF_Material_History.csv", mime="text/csv")
+    if not filtered.empty:
+        with st.expander("Delete an incorrect entry"):
+            delete_id = st.selectbox("Select entry ID to delete", filtered["id"].astype(int).tolist())
+            if st.button("Delete selected entry", type="secondary"):
+                with engine.begin() as conn:
+                    conn.execute(text("DELETE FROM entries WHERE id=:id"), {"id": int(delete_id)})
+                st.success("Entry deleted.")
+                st.rerun()
+
+with tab_reports:
+    st.subheader("Consumption reports")
+    r1, r2, r3 = st.columns(3)
+    report_lf = r1.selectbox("Furnace filter", ["Both", "LF-1", "LF-2"], key="report_lf")
+    date_from = r2.date_input("From date", value=date(date.today().year, 1, 1), key="date_from")
+    date_to = r3.date_input("To date", value=date.today(), key="date_to")
+    report = entries.copy()
+    if report_lf != "Both": report = report[report["furnace"] == report_lf]
+    if not report.empty: report = report[(report["entry_date"] >= date_from.isoformat()) & (report["entry_date"] <= date_to.isoformat())]
+    if report.empty:
+        st.info("No consumption records for the selected filters.")
+    else:
+        st.markdown("**Material-wise consumption**")
+        pivot = report.pivot_table(index="material_name", columns="furnace", values="quantity_kg", aggfunc="sum", fill_value=0)
+        for lf in ["LF-1", "LF-2"]:
+            if lf not in pivot.columns: pivot[lf] = 0.0
+        pivot = pivot[["LF-1", "LF-2"]]
+        pivot["Total (kg)"] = pivot.sum(axis=1)
+        st.dataframe(pivot.reset_index().rename(columns={"material_name":"Material"}), use_container_width=True, hide_index=True)
+        st.markdown("**Heat-wise consumption**")
+        heat_report = report.groupby(["furnace", "heat_id"], as_index=False).agg(Materials=("material_name", "nunique"), **{"Total consumption (kg)": ("quantity_kg", "sum")}).sort_values(["furnace", "heat_id"])
+        st.dataframe(heat_report, use_container_width=True, hide_index=True)
+        st.download_button("⬇️ Export report CSV", report.to_csv(index=False).encode("utf-8-sig"), file_name="LF_Consumption_Report.csv", mime="text/csv")
+
+with tab_materials:
+    st.subheader("Material master list")
+    st.caption("The original 12 HMI materials are preloaded. You can add spare materials for future use.")
+    mats = load_materials()
+    for _, mat in mats.iterrows():
+        c1, c2, c3, c4 = st.columns([0.6, 3, 1, 1])
+        c1.write(int(mat["id"]))
+        c2.write(str(mat["name"]))
+        c3.write("Active" if mat["active"] else "Disabled")
+        if c4.button("Disable" if mat["active"] else "Enable", key=f"toggle_{mat['id']}"):
+            with engine.begin() as conn:
+                conn.execute(text("UPDATE materials SET active=:active WHERE id=:id"), {"active": 0 if mat["active"] else 1, "id": int(mat["id"])})
+            st.rerun()
+    st.divider()
+    st.markdown("**Add spare material**")
+    with st.form("add_material_form"):
+        new_name = st.text_input("New material name")
+        add_submitted = st.form_submit_button("Add Material")
+        if add_submitted:
+            clean_name = new_name.strip()
+            if not clean_name:
+                st.error("Enter a material name.")
+            elif any(m.lower() == clean_name.lower() for m in mats["name"].tolist()):
+                st.error("A material with this name already exists.")
+            else:
+                with engine.begin() as conn:
+                    conn.execute(text("INSERT INTO materials(name, active, slot_type) VALUES (:name, 1, 'Spare')"), {"name": clean_name})
+                st.success(f"Added {clean_name}.")
+                st.rerun()
+
+st.divider()
+st.caption("Online version: PostgreSQL database. Public-link access is enabled; anyone with the URL can use the app.")
