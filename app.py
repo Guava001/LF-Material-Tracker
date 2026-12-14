@@ -132,7 +132,7 @@ def save_entry(active_heat, material_id, material_name, quantity, remarks):
 init_db()
 st.title("🏭 Ladle Furnace Material Tracker")
 st.caption("Heat-wise material consumption register | LF-1 and LF-2")
-st.warning("Public-link mode: anyone who has this URL can view, add, change material settings, and delete records. Do not enter confidential plant information. This free deployment is a pilot, not a guaranteed production-grade service.")
+st.warning("Public-link mode: anyone who has this URL can view, add, change material settings, and delete records.")
 
 entries = load_entries()
 total_qty = float(entries["quantity_kg"].sum()) if not entries.empty else 0.0
