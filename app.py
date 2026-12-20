@@ -581,43 +581,43 @@ with tab_entry:
                         )
                         st.rerun()
 
-
-        # st.subheader("Enter material quantities for this addition")
-        # st.caption("Enter quantities for every material used in this batch. Leave unused materials at 0. All entered materials will be saved under the same addition number.")
-        # materials = load_materials(active_only=True)
-        # if materials.empty:
-        #     st.warning("No active materials. Add or enable materials in Materials Setup.")
-        # else:
-        #     number = preview_addition_number(active_heat["furnace"], active_heat["heat_id"])
-        #     st.info(f"All quantities submitted together will be recorded as **{ordinal(number)}**.")
-        #     with st.form("batch_quantity_form", clear_on_submit=True):
-        #         for start_idx in range(0, len(materials), 3):
-        #             row = materials.iloc[start_idx:start_idx + 3]
-        #             cols = st.columns(3)
-        #             for col, (_, material) in zip(cols, row.iterrows()):
-        #                 mid = int(material["id"])
-        #                 with col:
-        #                     st.markdown(f"**{material['name']}**")
-        #                     st.number_input(
-        #                         "Quantity (kg)", min_value=0.0, value=0.0, step=1.0,
-        #                         format="%.3f", key=f"batch_qty_{mid}"
-        #                     )
-        #         remarks = st.text_input("Remarks for this addition (optional)")
-        #         save_batch = st.form_submit_button("Save this Addition", type="primary", use_container_width=True)
-        #         if save_batch:
-        #             material_rows = []
-        #             for _, material in materials.iterrows():
-        #                 mid = int(material["id"])
-        #                 qty = float(st.session_state.get(f"batch_qty_{mid}", 0.0))
-        #                 if qty > 0:
-        #                     material_rows.append((mid, str(material["name"]), qty))
-        #             if not material_rows:
-        #                 st.error("Enter a quantity greater than zero for at least one material.")
-        #             else:
-        #                 actual_number = save_batch_entry(active_heat, material_rows, remarks.strip())
-        #                 st.success(f"Saved {len(material_rows)} material line(s) as {ordinal(actual_number)}.")
-        #                 st.rerun()
-
+# SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS
+        st.subheader("Enter material quantities for this addition")
+        st.caption("Enter quantities for every material used in this batch. Leave unused materials at 0. All entered materials will be saved under the same addition number.")
+        materials = load_materials(active_only=True)
+        if materials.empty:
+            st.warning("No active materials. Add or enable materials in Materials Setup.")
+        else:
+            number = preview_addition_number(active_heat["furnace"], active_heat["heat_id"])
+            st.info(f"All quantities submitted together will be recorded as **{ordinal(number)}**.")
+            with st.form("batch_quantity_form", clear_on_submit=True):
+                for start_idx in range(0, len(materials), 3):
+                    row = materials.iloc[start_idx:start_idx + 3]
+                    cols = st.columns(3)
+                    for col, (_, material) in zip(cols, row.iterrows()):
+                        mid = int(material["id"])
+                        with col:
+                            st.markdown(f"**{material['name']}**")
+                            st.number_input(
+                                "Quantity (kg)", min_value=0.0, value=0.0, step=1.0,
+                                format="%.3f", key=f"batch_qty_{mid}"
+                            )
+                remarks = st.text_input("Remarks for this addition (optional)")
+                save_batch = st.form_submit_button("Save this Addition", type="primary", use_container_width=True)
+                if save_batch:
+                    material_rows = []
+                    for _, material in materials.iterrows():
+                        mid = int(material["id"])
+                        qty = float(st.session_state.get(f"batch_qty_{mid}", 0.0))
+                        if qty > 0:
+                            material_rows.append((mid, str(material["name"]), qty))
+                    if not material_rows:
+                        st.error("Enter a quantity greater than zero for at least one material.")
+                    else:
+                        actual_number = save_batch_entry(active_heat, material_rows, remarks.strip())
+                        st.success(f"Saved {len(material_rows)} material line(s) as {ordinal(actual_number)}.")
+                        st.rerun()
+# SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS
         st.divider()
         st.subheader("Entries recorded for this heat")
         current = load_entries()
