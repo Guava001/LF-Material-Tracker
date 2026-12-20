@@ -273,46 +273,7 @@ tab_entry, tab_batches, tab_history, tab_reports, tab_materials = st.tabs([
     "📊 Reports", "⚙️ Materials Setup"
 ])
 
-with tab_entry:
-
-        # Zoom controls apply only to the Add Material tab
-    if "entry_zoom" not in st.session_state:
-        st.session_state.entry_zoom = 1.0
-
-    zoom_col1, zoom_col2, zoom_col3, zoom_col4 = st.columns([1, 1, 1, 5])
-
-    with zoom_col1:
-        if st.button("➖ Zoom Out", key="entry_zoom_out", use_container_width=True):
-            st.session_state.entry_zoom = max(
-                0.70, round(st.session_state.entry_zoom - 0.10, 2)
-            )
-            st.rerun()
-
-    with zoom_col2:
-        if st.button("➕ Zoom In", key="entry_zoom_in", use_container_width=True):
-            st.session_state.entry_zoom = min(
-                1.30, round(st.session_state.entry_zoom + 0.10, 2)
-            )
-            st.rerun()
-
-    with zoom_col3:
-        if st.button("↺ Reset", key="entry_zoom_reset", use_container_width=True):
-            st.session_state.entry_zoom = 1.0
-            st.rerun()
-
-    with zoom_col4:
-        st.caption(f"Material Entry Zoom: {int(st.session_state.entry_zoom * 100)}%")
-
-    st.markdown(
-        f"""
-        <style>
-        .stTabs [data-baseweb="tab-panel"]:first-child {{
-            zoom: {st.session_state.entry_zoom};
-        }}
-        </style>
-        """,
-        unsafe_allow_html=True
-    )
+with tab_entry:    
     st.subheader("Active heat")
     if "active_heat" not in st.session_state:
         st.session_state.active_heat = None
@@ -506,6 +467,44 @@ with tab_entry:
                 "Total consumption for this heat",
                 f"{current['quantity_kg'].sum():,.3f} kg"
             )
+            # Zoom controls apply only to the Add Material tab
+    if "entry_zoom" not in st.session_state:
+        st.session_state.entry_zoom = 1.0
+
+    zoom_col1, zoom_col2, zoom_col3, zoom_col4 = st.columns([1, 1, 1, 5])
+
+    with zoom_col1:
+        if st.button("➖ Zoom Out", key="entry_zoom_out", use_container_width=True):
+            st.session_state.entry_zoom = max(
+                0.70, round(st.session_state.entry_zoom - 0.10, 2)
+            )
+            st.rerun()
+
+    with zoom_col2:
+        if st.button("➕ Zoom In", key="entry_zoom_in", use_container_width=True):
+            st.session_state.entry_zoom = min(
+                1.30, round(st.session_state.entry_zoom + 0.10, 2)
+            )
+            st.rerun()
+
+    with zoom_col3:
+        if st.button("↺ Reset", key="entry_zoom_reset", use_container_width=True):
+            st.session_state.entry_zoom = 1.0
+            st.rerun()
+
+    with zoom_col4:
+        st.caption(f"Material Entry Zoom: {int(st.session_state.entry_zoom * 100)}%")
+
+    st.markdown(
+        f"""
+        <style>
+        .stTabs [data-baseweb="tab-panel"]:first-child {{
+            zoom: {st.session_state.entry_zoom};
+        }}
+        </style>
+        """,
+        unsafe_allow_html=True
+    )
 
 
 with tab_batches:
