@@ -188,13 +188,24 @@ def load_batches():
 
 
 def load_batch_items(batch_id):
-    return pd.read_sql_query("""
-        SELECT bti.material_id, m.name AS material_name, bti.quantity_kg
-        FROM batch_template_items bti
-        JOIN materials m ON m.id = bti.material_id
+    query = text("""
+        SELECT
+            bti.material_id,
+            m.name AS material_name,
+            bti.quantity_kg
+        FROM batch_template_items AS bti
+        JOIN materials AS m
+            ON m.id = bti.material_id
         WHERE bti.batch_id = :batch_id
         ORDER BY bti.id
-    """, engine, params={"batch_id": batch_id})
+    """)
+
+    with engine.connect() as connection:
+        return pd.read_sql_query(
+            query,
+            connection,
+            params={"batch_id": batch_id}
+        )
 
 
 def save_batch_template(name, items, batch_id=None):
