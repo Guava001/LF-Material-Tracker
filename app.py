@@ -17,11 +17,8 @@ DEFAULT_MATERIALS = [
 
 def get_database_url() -> str:
     url = os.environ.get("DATABASE_URL")
-    if not url:
-        try:
-            url = st.secrets.get("database", {}).get("url")
-        except Exception:
-            url = None
+    if not url and "database" in st.secrets:
+        url = st.secrets["database"].get("url")
     if not url:
         st.error("Database connection is not configured. Add DATABASE_URL to Streamlit Secrets.")
         st.stop()
@@ -151,10 +148,128 @@ def ordinal(n):
     return f"{n}{suffix} Addition"
 
 
-def save_batch_entry(active_heat, material_rows, remarks=""):
-    """Save all material rows together under one addition number."""
-    if not material_rows:
-        raise ValueError("At least one material is required.")
+def save_batch_entry(active_heat, material_rows, remarks):
+    """Save all positive material quantities in one batch under one addition number."""
+
+    
+def load_batches():
+    return pd.read_sql_query(
+        "SELECT * FROM batch_templates ORDER BY name",
+        engine
+    )
+
+
+def load_batch_items(batch_id):
+    return pd.read_sql_query("""
+        SELECT bti.material_id, m.name AS material_name,
+               bti.quantity_kg
+        FROM batch_template_items bti
+        JOIN materials m ON m.id = bti.material_id
+        WHERE bti.batch_id = :batch_id
+        ORDER BY bti.id
+    """, engine, params={"batch_id": batch_id})
+
+
+def save_batch_template(name, items, batch_id=None):
+    with engine.begin() as conn:
+        if batch_id is None:
+            batch_id = conn.execute(
+                text("""
+                    INSERT INTO batch_templates(name)
+                    VALUES (:name)
+                    RETURNING id
+                """),
+                {"name": name}
+            ).scalar_one()
+        else:
+            conn.execute(
+                text("UPDATE batch_templates SET name=:name WHERE id=:id"),
+                {"name": name, "id": batch_id}
+            )
+            conn.execute(
+                text("DELETE FROM batch_template_items WHERE batch_id=:id"),
+                {"id": batch_id}
+            )
+
+        for _, item in items.iterrows():
+            if float(item["quantity_kg"]) > 0:
+                material_id = int(
+                    item["material_id"]
+                )
+                conn.execute(
+                    text("""
+                        INSERT INTO batch_template_items
+                        (batch_id, material_id, quantity_kg)
+                        VALUES (:batch_id, :material_id, :quantity)
+                    """),
+                    {
+                        "batch_id": batch_id,
+                        "material_id": material_id,
+                        "quantity": float(item["quantity_kg"])
+                    }
+                )
+
+    return batch_id
+
+
+def delete_batch_template(batch_id):
+    with engine.begin() as conn:
+        conn.execute(
+            text("DELETE FROM batch_templates WHERE id=:id"),
+            {"id": batch_id}
+        )
+
+
+def apply_batch_to_heat(active_heat, items):
+    with engine.begin() as conn:
+        number = conn.execute(text("""
+            INSERT INTO heat_sequences(furnace, heat_id, last_number)
+            VALUES (:f, :h, 1)
+            ON CONFLICT (furnace, heat_id)
+            DO UPDATE SET last_number =
+                heat_sequences.last_number + 1
+            RETURNING last_number
+        """), {
+            "f": active_heat["furnace"],
+            "h": active_heat["heat_id"]
+        }).scalar_one()
+
+        for _, item in items.iterrows():
+            material_id = int(item["material_id"])
+            quantity = float(item["quantity_kg"])
+
+            if quantity <= 0:
+                continue
+
+            material_name = conn.execute(
+                text("SELECT name FROM materials WHERE id=:id"),
+                {"id": material_id}
+            ).scalar_one()
+
+            conn.execute(text("""
+                INSERT INTO entries
+                (entry_date, furnace, heat_id, shift, operator,
+                 material_id, material_name, quantity_kg,
+                 addition, remarks)
+                VALUES
+                (:date, :furnace, :heat_id, :shift, :operator,
+                 :material_id, :material_name, :quantity,
+                 :addition, :remarks)
+            """), {
+                "date": active_heat["date"],
+                "furnace": active_heat["furnace"],
+                "heat_id": active_heat["heat_id"],
+                "shift": active_heat["shift"],
+                "operator": active_heat["operator"],
+                "material_id": material_id,
+                "material_name": material_name,
+                "quantity": quantity,
+                "addition": ordinal(number),
+                "remarks": "Applied from batch template"
+            })
+
+    return number
+
     with engine.begin() as conn:
         number = conn.execute(text("""
             INSERT INTO heat_sequences(furnace, heat_id, last_number)
@@ -164,78 +279,20 @@ def save_batch_entry(active_heat, material_rows, remarks=""):
             RETURNING last_number
         """), {"f": active_heat["furnace"], "h": active_heat["heat_id"]}).scalar_one()
         for material_id, material_name, quantity in material_rows:
-            quantity = float(quantity)
-            if quantity <= 0:
-                continue
             conn.execute(text("""
                 INSERT INTO entries
                 (entry_date, furnace, heat_id, shift, operator, material_id,
                  material_name, quantity_kg, addition, remarks)
-                VALUES (:entry_date, :furnace, :heat_id, :shift, :operator,
-                        :material_id, :material_name, :quantity_kg, :addition, :remarks)
+                VALUES (:entry_date, :furnace, :heat_id, :shift, :operator, :material_id,
+                        :material_name, :quantity_kg, :addition, :remarks)
             """), {
                 "entry_date": active_heat["date"], "furnace": active_heat["furnace"],
                 "heat_id": active_heat["heat_id"], "shift": active_heat["shift"],
-                "operator": active_heat["operator"], "material_id": int(material_id),
-                "material_name": str(material_name), "quantity_kg": quantity,
-                "addition": ordinal(number), "remarks": remarks
+                "operator": active_heat["operator"], "material_id": material_id,
+                "material_name": material_name, "quantity_kg": quantity,
+                "addition": ordinal(number), "remarks": remarks,
             })
     return number
-
-
-def load_batches():
-    return pd.read_sql_query("SELECT id, name, created_at FROM batch_templates ORDER BY name", engine)
-
-
-def load_batch_items(batch_id):
-    return pd.read_sql_query(text("""
-        SELECT bti.material_id, m.name AS material_name, bti.quantity_kg
-        FROM batch_template_items bti
-        JOIN materials m ON m.id = bti.material_id
-        WHERE bti.batch_id = :batch_id ORDER BY bti.id
-    """), engine, params={"batch_id": int(batch_id)})
-
-
-def save_batch_template(name, items, batch_id=None):
-    clean_name = str(name).strip()
-    if not clean_name or items.empty:
-        raise ValueError("A batch name and at least one material are required.")
-    with engine.begin() as conn:
-        if batch_id is None:
-            batch_id = conn.execute(
-                text("INSERT INTO batch_templates(name) VALUES (:name) RETURNING id"),
-                {"name": clean_name}
-            ).scalar_one()
-        else:
-            conn.execute(text("UPDATE batch_templates SET name=:name WHERE id=:id"),
-                         {"name": clean_name, "id": int(batch_id)})
-            conn.execute(text("DELETE FROM batch_template_items WHERE batch_id=:id"),
-                         {"id": int(batch_id)})
-        for _, item in items.iterrows():
-            qty = float(item["quantity_kg"])
-            if qty <= 0:
-                continue
-            conn.execute(text("""
-                INSERT INTO batch_template_items(batch_id, material_id, quantity_kg)
-                VALUES (:batch_id, :material_id, :quantity)
-            """), {"batch_id": int(batch_id), "material_id": int(item["material_id"]),
-                   "quantity": qty})
-    return int(batch_id)
-
-
-def delete_batch_template(batch_id):
-    with engine.begin() as conn:
-        conn.execute(text("DELETE FROM batch_templates WHERE id=:id"), {"id": int(batch_id)})
-
-
-def apply_batch_to_heat(active_heat, items):
-    rows = [
-        (int(item["material_id"]), str(item["material_name"]), float(item["quantity_kg"]))
-        for _, item in items.iterrows() if float(item["quantity_kg"]) > 0
-    ]
-    if not rows:
-        raise ValueError("At least one material quantity must be greater than zero.")
-    return save_batch_entry(active_heat, rows, "Applied from saved batch template")
 
 
 init_db()
@@ -525,6 +582,42 @@ with tab_entry:
                         st.rerun()
 
 # SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS
+        st.subheader("Enter material quantities for this addition")
+        st.caption("Enter quantities for every material used in this batch. Leave unused materials at 0. All entered materials will be saved under the same addition number.")
+        materials = load_materials(active_only=True)
+        if materials.empty:
+            st.warning("No active materials. Add or enable materials in Materials Setup.")
+        else:
+            number = preview_addition_number(active_heat["furnace"], active_heat["heat_id"])
+            st.info(f"All quantities submitted together will be recorded as **{ordinal(number)}**.")
+            with st.form("batch_quantity_form", clear_on_submit=True):
+                for start_idx in range(0, len(materials), 3):
+                    row = materials.iloc[start_idx:start_idx + 3]
+                    cols = st.columns(3)
+                    for col, (_, material) in zip(cols, row.iterrows()):
+                        mid = int(material["id"])
+                        with col:
+                            st.markdown(f"**{material['name']}**")
+                            st.number_input(
+                                "Quantity (kg)", min_value=0.0, value=0.0, step=1.0,
+                                format="%.3f", key=f"batch_qty_{mid}"
+                            )
+                remarks = st.text_input("Remarks for this addition (optional)")
+                save_batch = st.form_submit_button("Save this Addition", type="primary", use_container_width=True)
+                if save_batch:
+                    material_rows = []
+                    for _, material in materials.iterrows():
+                        mid = int(material["id"])
+                        qty = float(st.session_state.get(f"batch_qty_{mid}", 0.0))
+                        if qty > 0:
+                            material_rows.append((mid, str(material["name"]), qty))
+                    if not material_rows:
+                        st.error("Enter a quantity greater than zero for at least one material.")
+                    else:
+                        actual_number = save_batch_entry(active_heat, material_rows, remarks.strip())
+                        st.success(f"Saved {len(material_rows)} material line(s) as {ordinal(actual_number)}.")
+                        st.rerun()
+# SSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS
         st.divider()
         st.subheader("Entries recorded for this heat")
         current = load_entries()
@@ -541,115 +634,162 @@ with tab_entry:
 
 with tab_batches:
     st.subheader("Reusable Batch Library")
-    st.caption("Create a named material recipe once, then apply it to any heat.")
 
     active_materials = load_materials(active_only=True)
-    if active_materials.empty:
-        st.warning("No active materials. Enable materials in Materials Setup first.")
-    else:
-        # ID suffixes distinguish duplicate HMI names such as C LIME and Mixed Mat.
-        material_labels = {
-            f"{row['name']} (ID {int(row['id'])})": int(row["id"])
-            for _, row in active_materials.iterrows()
+    material_options = dict(
+        zip(active_materials["name"], active_materials["id"])
+    )
+
+    st.markdown("### Create a new batch")
+
+    batch_name = st.text_input(
+        "Batch name",
+        placeholder="Example: Preaddition"
+    )
+
+    new_batch_items = pd.DataFrame(
+        columns=["material_name", "quantity_kg"]
+    )
+
+    new_batch_items = st.data_editor(
+        new_batch_items,
+        num_rows="dynamic",
+        use_container_width=True,
+        key="new_batch_editor",
+        column_config={
+            "material_name": st.column_config.SelectboxColumn(
+                "Material",
+                options=list(material_options.keys()),
+                required=True
+            ),
+            "quantity_kg": st.column_config.NumberColumn(
+                "Quantity (kg)",
+                min_value=0.001,
+                format="%.3f",
+                required=True
+            )
         }
-        label_by_id = {value: label for label, value in material_labels.items()}
+    )
 
-        st.markdown("### Create a new batch")
-        batch_name = st.text_input("Batch name", placeholder="Example: Preaddition",
-                                   key="new_batch_name")
-        blank = pd.DataFrame({"material": [None], "quantity_kg": [None]})
-        new_items = st.data_editor(
-            blank, num_rows="dynamic", use_container_width=True,
-            key="new_batch_editor_v2",
-            column_config={
-                "material": st.column_config.SelectboxColumn(
-                    "Material", options=list(material_labels), required=True),
-                "quantity_kg": st.column_config.NumberColumn(
-                    "Quantity (kg)", min_value=0.001, step=1.0,
-                    format="%.3f", required=True)
-            })
-
-        if st.button("Save New Batch", type="primary", key="save_new_batch"):
-            existing_names = load_batches()["name"].astype(str).str.casefold().tolist()
-            rows = new_items.dropna(subset=["material", "quantity_kg"]).copy()
-            if not batch_name.strip():
-                st.error("Enter a batch name.")
-            elif batch_name.strip().casefold() in existing_names:
-                st.error("A batch with this name already exists.")
-            elif rows.empty:
-                st.error("Add at least one complete material and quantity row.")
-            elif (pd.to_numeric(rows["quantity_kg"], errors="coerce") <= 0).any():
-                st.error("All quantities must be greater than zero.")
-            else:
-                save_df = pd.DataFrame({
-                    "material_id": rows["material"].map(material_labels),
-                    "quantity_kg": pd.to_numeric(rows["quantity_kg"])
-                })
-                try:
-                    save_batch_template(batch_name.strip(), save_df)
-                    st.success(f"Batch '{batch_name.strip()}' created successfully.")
-                    st.rerun()
-                except Exception as exc:
-                    st.error(f"Could not create batch: {exc}")
-
-        st.divider()
-        st.markdown("### Edit or delete existing batches")
-        batches = load_batches()
-        if batches.empty:
-            st.info("No saved batches yet.")
+    if st.button("Save New Batch", type="primary"):
+        if not batch_name.strip():
+            st.error("Enter a batch name.")
+        elif new_batch_items.empty:
+            st.error("Add at least one material.")
+        elif batch_name.strip() in load_batches()["name"].tolist():
+            st.error("A batch with this name already exists.")
+        elif (
+            new_batch_items["material_name"].isna().any()
+            or new_batch_items["quantity_kg"].isna().any()
+            or (new_batch_items["quantity_kg"] <= 0).any()
+        ):
+            st.error("Complete all material and quantity fields.")
         else:
-            selected_id = st.selectbox(
-                "Select batch to edit", batches["id"].astype(int).tolist(),
-                format_func=lambda bid: batches.loc[batches["id"] == bid, "name"].iloc[0],
-                key="edit_batch_choice_v2")
-            selected = batches.loc[batches["id"] == selected_id].iloc[0]
-            edited_name = st.text_input("Batch name", value=str(selected["name"]),
-                                        key=f"edit_batch_name_{selected_id}")
-            old_items = load_batch_items(selected_id)
-            edit_df = pd.DataFrame({
-                "material": old_items["material_id"].map(label_by_id),
-                "quantity_kg": old_items["quantity_kg"]
-            })
-            edited_items = st.data_editor(
-                edit_df, num_rows="dynamic", use_container_width=True,
-                key=f"edit_batch_items_v2_{selected_id}",
-                column_config={
-                    "material": st.column_config.SelectboxColumn(
-                        "Material", options=list(material_labels), required=True),
-                    "quantity_kg": st.column_config.NumberColumn(
-                        "Quantity (kg)", min_value=0.001, step=1.0,
-                        format="%.3f", required=True)
-                })
-            c1, c2 = st.columns(2)
-            if c1.button("Save Batch Changes", type="primary"):
-                rows = edited_items.dropna(subset=["material", "quantity_kg"]).copy()
-                duplicate = any(
-                    str(r["name"]).casefold() == edited_name.strip().casefold()
-                    and int(r["id"]) != int(selected_id)
-                    for _, r in batches.iterrows())
-                if not edited_name.strip():
-                    st.error("Batch name cannot be empty.")
-                elif duplicate:
-                    st.error("Another batch already has this name.")
-                elif rows.empty:
-                    st.error("A batch must contain at least one complete material row.")
-                elif (pd.to_numeric(rows["quantity_kg"], errors="coerce") <= 0).any():
-                    st.error("All quantities must be greater than zero.")
-                else:
-                    save_df = pd.DataFrame({
-                        "material_id": rows["material"].map(material_labels),
-                        "quantity_kg": pd.to_numeric(rows["quantity_kg"])
-                    })
-                    try:
-                        save_batch_template(edited_name.strip(), save_df, selected_id)
-                        st.success("Batch updated.")
-                        st.rerun()
-                    except Exception as exc:
-                        st.error(f"Could not update batch: {exc}")
-            if c2.button("Delete Batch"):
-                delete_batch_template(selected_id)
-                st.success("Batch deleted.")
+            save_items = new_batch_items.copy()
+            save_items["material_id"] = save_items[
+                "material_name"
+            ].map(material_options)
+
+            save_batch_template(
+                batch_name.strip(),
+                save_items
+            )
+
+            st.success("Batch created successfully.")
+            st.rerun()
+
+    st.divider()
+    st.markdown("### Edit or delete existing batches")
+
+    batches = load_batches()
+
+    if batches.empty:
+        st.info("No saved batches yet.")
+    else:
+        batch_choice = st.selectbox(
+            "Select batch",
+            batches["id"].tolist(),
+            format_func=lambda x: batches.loc[
+                batches["id"] == x, "name"
+            ].iloc[0],
+            key="edit_batch_choice"
+        )
+
+        selected_batch = batches[
+            batches["id"] == batch_choice
+        ].iloc[0]
+
+        st.write(f"Editing: **{selected_batch['name']}**")
+
+        edited_name = st.text_input(
+            "Batch name",
+            value=selected_batch["name"],
+            key=f"batch_name_{batch_choice}"
+        )
+
+        existing_items = load_batch_items(batch_choice)
+
+        editor_items = existing_items[
+            ["material_name", "quantity_kg"]
+        ].copy()
+
+        edited_items = st.data_editor(
+            editor_items,
+            num_rows="dynamic",
+            use_container_width=True,
+            key=f"edit_batch_{batch_choice}",
+            column_config={
+                "material_name": st.column_config.SelectboxColumn(
+                    "Material",
+                    options=list(material_options.keys()),
+                    required=True
+                ),
+                "quantity_kg": st.column_config.NumberColumn(
+                    "Quantity (kg)",
+                    min_value=0.001,
+                    format="%.3f",
+                    required=True
+                )
+            }
+        )
+
+        c1, c2 = st.columns(2)
+
+        if c1.button("Save Batch Changes", type="primary"):
+            if not edited_name.strip():
+                st.error("Batch name cannot be empty.")
+            elif edited_items.empty:
+                st.error("A batch must contain at least one material.")
+            elif (
+                edited_items["material_name"].isna().any()
+                or edited_items["quantity_kg"].isna().any()
+                or (edited_items["quantity_kg"] <= 0).any()
+            ):
+                st.error("Complete all material and quantity fields.")
+            elif (
+                edited_name.strip() in batches["name"].tolist()
+                and edited_name.strip() != selected_batch["name"]
+            ):
+                st.error("Another batch already has this name.")
+            else:
+                save_items = edited_items.copy()
+                save_items["material_id"] = save_items[
+                    "material_name"
+                ].map(material_options)
+
+                save_batch_template(
+                    edited_name.strip(),
+                    save_items,
+                    batch_choice
+                )
+
+                st.success("Batch updated.")
                 st.rerun()
+
+        if c2.button("Delete Batch"):
+            delete_batch_template(batch_choice)
+            st.success("Batch deleted.")
+            st.rerun()
 
 
 with tab_history:
