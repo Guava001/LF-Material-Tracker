@@ -1,5 +1,6 @@
 import os
-from datetime import date
+from datetime import date, datetime
+from zoneinfo import ZoneInfo
 
 import pandas as pd
 import streamlit as st
@@ -63,6 +64,12 @@ def init_db():
             last_number BIGINT NOT NULL DEFAULT 0,
             PRIMARY KEY (furnace, heat_id)
         )""",
+        """CREATE TABLE IF NOT EXISTS heat_register (
+            furnace TEXT NOT NULL,
+            heat_id TEXT NOT NULL,
+            started_at TIMESTAMPTZ NOT NULL DEFAULT CURRENT_TIMESTAMP,
+            PRIMARY KEY (furnace, heat_id)
+        )""",
         "CREATE INDEX IF NOT EXISTS idx_entries_heat ON entries(furnace, heat_id)",
         "CREATE INDEX IF NOT EXISTS idx_entries_date ON entries(entry_date)",
     ]
@@ -95,6 +102,30 @@ def preview_addition_number(furnace, heat_id):
     return int(count or 0) + 1
 
 
+def next_heat_id(furnace):
+    """Suggest the next numeric heat ID for the selected furnace; operator can edit it."""
+    with engine.connect() as conn:
+        latest = conn.execute(text("""
+            SELECT MAX(heat_id::BIGINT)
+            FROM (
+                SELECT heat_id FROM entries WHERE furnace=:f AND heat_id ~ '^[0-9]+$'
+                UNION ALL
+                SELECT heat_id FROM heat_register WHERE furnace=:f AND heat_id ~ '^[0-9]+$'
+            ) AS all_heat_ids
+        """), {"f": furnace}).scalar()
+    return str(int(latest) + 1) if latest is not None else ""
+
+
+def current_shift():
+    # Plant shift schedule uses Indian local time, independent of cloud-server timezone.
+    now = datetime.now(ZoneInfo("Asia/Kolkata")).time()
+    if 6 <= now.hour < 14:
+        return "A"
+    if 14 <= now.hour < 22:
+        return "B"
+    return "C"
+
+
 def ordinal(n):
     if 10 <= n % 100 <= 20:
         suffix = "th"
@@ -103,8 +134,8 @@ def ordinal(n):
     return f"{n}{suffix} Addition"
 
 
-def save_entry(active_heat, material_id, material_name, quantity, remarks):
-    # Atomic per-heat numbering: simultaneous operators cannot receive the same number.
+def save_batch_entry(active_heat, material_rows, remarks):
+    """Save all positive material quantities in one batch under one addition number."""
     with engine.begin() as conn:
         number = conn.execute(text("""
             INSERT INTO heat_sequences(furnace, heat_id, last_number)
@@ -113,19 +144,20 @@ def save_entry(active_heat, material_id, material_name, quantity, remarks):
             DO UPDATE SET last_number = heat_sequences.last_number + 1
             RETURNING last_number
         """), {"f": active_heat["furnace"], "h": active_heat["heat_id"]}).scalar_one()
-        conn.execute(text("""
-            INSERT INTO entries
-            (entry_date, furnace, heat_id, shift, operator, material_id,
-             material_name, quantity_kg, addition, remarks)
-            VALUES (:entry_date, :furnace, :heat_id, :shift, :operator, :material_id,
-                    :material_name, :quantity_kg, :addition, :remarks)
-        """), {
-            "entry_date": active_heat["date"], "furnace": active_heat["furnace"],
-            "heat_id": active_heat["heat_id"], "shift": active_heat["shift"],
-            "operator": active_heat["operator"], "material_id": material_id,
-            "material_name": material_name, "quantity_kg": quantity,
-            "addition": ordinal(number), "remarks": remarks,
-        })
+        for material_id, material_name, quantity in material_rows:
+            conn.execute(text("""
+                INSERT INTO entries
+                (entry_date, furnace, heat_id, shift, operator, material_id,
+                 material_name, quantity_kg, addition, remarks)
+                VALUES (:entry_date, :furnace, :heat_id, :shift, :operator, :material_id,
+                        :material_name, :quantity_kg, :addition, :remarks)
+            """), {
+                "entry_date": active_heat["date"], "furnace": active_heat["furnace"],
+                "heat_id": active_heat["heat_id"], "shift": active_heat["shift"],
+                "operator": active_heat["operator"], "material_id": material_id,
+                "material_name": material_name, "quantity_kg": quantity,
+                "addition": ordinal(number), "remarks": remarks,
+            })
     return number
 
 
@@ -148,29 +180,32 @@ with tab_entry:
     st.subheader("Active heat")
     if "active_heat" not in st.session_state:
         st.session_state.active_heat = None
-    if "selected_material_id" not in st.session_state:
-        st.session_state.selected_material_id = None
     active_heat = st.session_state.active_heat
 
     if active_heat is None:
-        st.info("Start a heat by entering its details once. You can then add as many materials as required.")
+        st.info("Start a heat by entering its details once. Heat ID is suggested automatically and can be edited.")
+        furnace = st.selectbox("Ladle Furnace", ["LF-1", "LF-2"], key="start_furnace")
+        suggested_heat_id = next_heat_id(furnace)
         with st.form("start_heat_form"):
-            c1, c2 = st.columns(2)
-            furnace = c1.selectbox("Ladle Furnace", ["LF-1", "LF-2"])
-            heat_id = c2.text_input("Heat ID *", placeholder="e.g. 2600145")
+            heat_id = st.text_input("Heat ID *", value=suggested_heat_id, placeholder="e.g. 2600145")
             c3, c4 = st.columns(2)
             heat_date = c3.date_input("Date", value=date.today())
-            shift = c4.selectbox("Shift", ["A", "B", "C"])
+            detected_shift = current_shift()
+            shift = c4.text_input("Shift (automatic from plant time)", value=detected_shift, disabled=True)
             operator = st.text_input("Operator / Recorded by")
             start = st.form_submit_button("Start Heat", type="primary", use_container_width=True)
             if start:
                 if not heat_id.strip():
                     st.error("Please enter a Heat ID.")
                 else:
+                    with engine.begin() as conn:
+                        conn.execute(text("""
+                            INSERT INTO heat_register(furnace, heat_id) VALUES (:f, :h)
+                            ON CONFLICT (furnace, heat_id) DO NOTHING
+                        """), {"f": furnace, "h": heat_id.strip()})
                     st.session_state.active_heat = {"furnace": furnace, "heat_id": heat_id.strip(),
                                                     "date": heat_date.isoformat(), "shift": shift,
                                                     "operator": operator.strip()}
-                    st.session_state.selected_material_id = None
                     st.rerun()
     else:
         a, b = st.columns([4, 1])
@@ -179,53 +214,43 @@ with tab_entry:
         with b:
             if st.button("End / Change Heat", use_container_width=True):
                 st.session_state.active_heat = None
-                st.session_state.selected_material_id = None
                 st.rerun()
 
-        st.subheader("Select material")
-        st.caption("Click a material box. Then enter the quantity to record that addition.")
+        st.subheader("Enter material quantities for this addition")
+        st.caption("Enter quantities for every material used in this batch. Leave unused materials at 0. All entered materials will be saved under the same addition number.")
         materials = load_materials(active_only=True)
         if materials.empty:
             st.warning("No active materials. Add or enable materials in Materials Setup.")
         else:
-            for start_idx in range(0, len(materials), 3):
-                row = materials.iloc[start_idx:start_idx + 3]
-                cols = st.columns(3)
-                for col, (_, material) in zip(cols, row.iterrows()):
-                    mid = int(material["id"])
-                    with col:
-                        selected = st.session_state.selected_material_id == mid
-                        if st.button(("✓ " if selected else "") + str(material["name"]), key=f"material_button_{mid}",
-                                     use_container_width=True, type="primary" if selected else "secondary"):
-                            st.session_state.selected_material_id = mid
-                            st.rerun()
-
-        selected_id = st.session_state.selected_material_id
-        selected = materials[materials["id"] == selected_id] if selected_id is not None and not materials.empty else pd.DataFrame()
-        if not selected.empty:
-            mr = selected.iloc[0]
-            material_name, material_id = str(mr["name"]), int(mr["id"])
             number = preview_addition_number(active_heat["furnace"], active_heat["heat_id"])
-            st.divider()
-            st.subheader(f"Add {material_name}")
-            st.info(f"Next expected sequence: **{ordinal(number)}**. The final number is assigned safely when saved.")
-            with st.form("quantity_form", clear_on_submit=True):
-                quantity = st.number_input("Quantity added (kg)", min_value=0.0, step=1.0, format="%.3f")
-                remarks = st.text_input("Remarks (optional)")
-                c_save, c_cancel = st.columns(2)
-                save = c_save.form_submit_button("Save Quantity", type="primary", use_container_width=True)
-                cancel = c_cancel.form_submit_button("Cancel", use_container_width=True)
-                if save:
-                    if quantity <= 0:
-                        st.error("Quantity must be greater than zero.")
+            st.info(f"All quantities submitted together will be recorded as **{ordinal(number)}**.")
+            with st.form("batch_quantity_form", clear_on_submit=True):
+                for start_idx in range(0, len(materials), 3):
+                    row = materials.iloc[start_idx:start_idx + 3]
+                    cols = st.columns(3)
+                    for col, (_, material) in zip(cols, row.iterrows()):
+                        mid = int(material["id"])
+                        with col:
+                            st.markdown(f"**{material['name']}**")
+                            st.number_input(
+                                "Quantity (kg)", min_value=0.0, value=0.0, step=1.0,
+                                format="%.3f", key=f"batch_qty_{mid}"
+                            )
+                remarks = st.text_input("Remarks for this addition (optional)")
+                save_batch = st.form_submit_button("Save this Addition", type="primary", use_container_width=True)
+                if save_batch:
+                    material_rows = []
+                    for _, material in materials.iterrows():
+                        mid = int(material["id"])
+                        qty = float(st.session_state.get(f"batch_qty_{mid}", 0.0))
+                        if qty > 0:
+                            material_rows.append((mid, str(material["name"]), qty))
+                    if not material_rows:
+                        st.error("Enter a quantity greater than zero for at least one material.")
                     else:
-                        actual_number = save_entry(active_heat, material_id, material_name, quantity, remarks.strip())
-                        st.session_state.selected_material_id = None
-                        st.success(f"Saved {quantity:,.3f} kg of {material_name} as {ordinal(actual_number)}.")
+                        actual_number = save_batch_entry(active_heat, material_rows, remarks.strip())
+                        st.success(f"Saved {len(material_rows)} material line(s) as {ordinal(actual_number)}.")
                         st.rerun()
-                if cancel:
-                    st.session_state.selected_material_id = None
-                    st.rerun()
 
         st.divider()
         st.subheader("Entries recorded for this heat")
