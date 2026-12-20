@@ -217,106 +217,106 @@ with tab_entry:
                 st.rerun()
 
         
-        st.subheader("Prepare a Draft Batch")
-        st.caption(
-            "Add materials to the draft, edit their quantities or remove them. "
-            "Nothing is recorded in the database until you submit the batch."
-        )
+        # st.subheader("Prepare a Draft Batch")
+        # st.caption(
+        #     "Add materials to the draft, edit their quantities or remove them. "
+        #     "Nothing is recorded in the database until you submit the batch."
+        # )
 
-        # Keep separate drafts for each furnace and heat.
-        draft_key = f"{active_heat['furnace']}:{active_heat['heat_id']}"
+        # # Keep separate drafts for each furnace and heat.
+        # draft_key = f"{active_heat['furnace']}:{active_heat['heat_id']}"
 
-        if "draft_batches" not in st.session_state:
-            st.session_state.draft_batches = {}
+        # if "draft_batches" not in st.session_state:
+        #     st.session_state.draft_batches = {}
 
-        if "draft_line_counter" not in st.session_state:
-            st.session_state.draft_line_counter = 0
+        # if "draft_line_counter" not in st.session_state:
+        #     st.session_state.draft_line_counter = 0
 
-        draft = st.session_state.draft_batches.setdefault(draft_key, [])
+        # draft = st.session_state.draft_batches.setdefault(draft_key, [])
 
-        materials = load_materials(active_only=True)
+        # materials = load_materials(active_only=True)
 
-        if materials.empty:
-            st.warning("No active materials. Add or enable materials in Materials Setup.")
-        else:
-            # Show the addition number that will be assigned on submission.
-            number = preview_addition_number(
-                active_heat["furnace"], active_heat["heat_id"]
-            )
-            st.info(f"Next batch will be recorded as **{ordinal(number)}**.")
+        # if materials.empty:
+        #     st.warning("No active materials. Add or enable materials in Materials Setup.")
+        # else:
+        #     # Show the addition number that will be assigned on submission.
+        #     number = preview_addition_number(
+        #         active_heat["furnace"], active_heat["heat_id"]
+        #     )
+        #     st.info(f"Next batch will be recorded as **{ordinal(number)}**.")
 
-            # Select material and quantity to add to the draft.
-            st.markdown("### Add material to draft")
+        #     # Select material and quantity to add to the draft.
+        #     st.markdown("### Add material to draft")
 
-            material_names = materials["name"].tolist()
-            selected_name = st.selectbox(
-                "Select material",
-                material_names,
-                key=f"draft_material_{draft_key}"
-            )
+        #     material_names = materials["name"].tolist()
+        #     selected_name = st.selectbox(
+        #         "Select material",
+        #         material_names,
+        #         key=f"draft_material_{draft_key}"
+        #     )
 
-            new_quantity = st.number_input(
-                "Quantity (kg)",
-                min_value=0.0,
-                step=1.0,
-                format="%.3f",
-                key=f"draft_new_quantity_{draft_key}"
-            )
+        #     new_quantity = st.number_input(
+        #         "Quantity (kg)",
+        #         min_value=0.0,
+        #         step=1.0,
+        #         format="%.3f",
+        #         key=f"draft_new_quantity_{draft_key}"
+        #     )
 
-            if st.button("➕ Add to Draft Batch", type="secondary"):
-                if new_quantity <= 0:
-                    st.error("Enter a quantity greater than zero.")
-                else:
-                    selected_row = materials[
-                        materials["name"] == selected_name
-                    ].iloc[0]
+        #     if st.button("➕ Add to Draft Batch", type="secondary"):
+        #         if new_quantity <= 0:
+        #             st.error("Enter a quantity greater than zero.")
+        #         else:
+        #             selected_row = materials[
+        #                 materials["name"] == selected_name
+        #             ].iloc[0]
 
-                    st.session_state.draft_line_counter += 1
+        #             st.session_state.draft_line_counter += 1
 
-                    draft.append({
-                        "line_id": st.session_state.draft_line_counter,
-                        "material_id": int(selected_row["id"]),
-                        "material_name": str(selected_row["name"]),
-                        "quantity": float(new_quantity)
-                    })
+        #             draft.append({
+        #                 "line_id": st.session_state.draft_line_counter,
+        #                 "material_id": int(selected_row["id"]),
+        #                 "material_name": str(selected_row["name"]),
+        #                 "quantity": float(new_quantity)
+        #             })
 
-                    st.rerun()
+        #             st.rerun()
 
-            st.divider()
+        #     st.divider()
 
-            # Display draft lines with editable quantities and delete buttons.
-            st.markdown("### Pending Batch")
+        #     # Display draft lines with editable quantities and delete buttons.
+        #     st.markdown("### Pending Batch")
 
-            if not draft:
-                st.info("No materials added to this draft yet.")
-            else:
-                for item in draft:
-                    line_id = item["line_id"]
-                    qty_key = f"draft_edit_qty_{draft_key}_{line_id}"
+        #     if not draft:
+        #         st.info("No materials added to this draft yet.")
+        #     else:
+        #         for item in draft:
+        #             line_id = item["line_id"]
+        #             qty_key = f"draft_edit_qty_{draft_key}_{line_id}"
 
-                    if qty_key not in st.session_state:
-                        st.session_state[qty_key] = float(item["quantity"])
+        #             if qty_key not in st.session_state:
+        #                 st.session_state[qty_key] = float(item["quantity"])
 
-                    c1, c2, c3 = st.columns([3, 2, 1])
+        #             c1, c2, c3 = st.columns([3, 2, 1])
 
-                    c1.write(f"**{item['material_name']}**")
+        #             c1.write(f"**{item['material_name']}**")
 
-                    c2.number_input(
-                        "Quantity (kg)",
-                        min_value=0.0,
-                        step=1.0,
-                        format="%.3f",
-                        key=qty_key
-                    )
+        #             c2.number_input(
+        #                 "Quantity (kg)",
+        #                 min_value=0.0,
+        #                 step=1.0,
+        #                 format="%.3f",
+        #                 key=qty_key
+        #             )
 
-                    if c3.button(
-                        "🗑️ Delete",
-                        key=f"draft_delete_{draft_key}_{line_id}"
-                    ):
-                        draft[:] = [
-                            x for x in draft if x["line_id"] != line_id
-                        ]
-                        st.rerun()
+        #             if c3.button(
+        #                 "🗑️ Delete",
+        #                 key=f"draft_delete_{draft_key}_{line_id}"
+        #             ):
+        #                 draft[:] = [
+        #                     x for x in draft if x["line_id"] != line_id
+        #                 ]
+        #                 st.rerun()
 
                 # st.divider()
 
